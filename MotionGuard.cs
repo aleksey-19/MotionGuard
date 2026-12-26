@@ -14,8 +14,8 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.2.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.2.0.0")]
 [assembly: System.Reflection.AssemblyProduct("MotionGuard")]
 namespace MotionGuard {
  public class Rule { public string Path; public bool Enable; }
@@ -26,7 +26,7 @@ namespace MotionGuard {
   public Dictionary<string,Verdict> Cache = new Dictionary<string,Verdict>();
   public string MulPath = "";
   public bool Online = true;
-  public bool ForceClose=false; public int Mode=0,DelayStart=2,DelayStop=5;
+  public bool FullExit=false;public bool ForceClose=false; public int WindowAction=1;public int Mode=0,DelayStart=2,DelayStop=5;
   public bool Paused = false;
  }
  public class Game { public string Title, Dir, SteamId; }
@@ -132,7 +132,7 @@ namespace MotionGuard {
    cfg=Load();cfg.Mode=Math.Max(0,Math.Min(2,cfg.Mode));cfg.DelayStart=Math.Max(0,Math.Min(120,cfg.DelayStart));cfg.DelayStop=Math.Max(0,Math.Min(120,cfg.DelayStop)); if(cfg.Cache!=null)foreach(var k in cfg.Cache.Keys.ToArray())if(cfg.Cache[k].State=="unknown"&&(cfg.Cache[k].Info!="Нет совпадения в Steam"||cfg.Cache[k].At<DateTime.UtcNow.AddDays(-1)))cfg.Cache.Remove(k); if(cfg.Rules==null)cfg.Rules=new List<Rule>();if(cfg.Roots==null)cfg.Roots=new List<string>();if(cfg.Cache==null)cfg.Cache=new Dictionary<string,Verdict>();
    tray=new NotifyIcon{Icon=Logo(),Text="MotionGuard — ожидание игры",Visible=true};
    var menu=new ContextMenuStrip();menu.Items.Add("Настройки",null,(s,e)=>ShowSettings());menu.Items.Add("Пауза / Продолжить",null,(s,e)=>{cfg.Paused=!cfg.Paused;dirty=true;Log(cfg.Paused?"Пауза":"Продолжение");Save();UpdateStatus(cfg.Paused?"Пауза":"Наблюдение");});menu.Items.Add("Выход",null,(s,e)=>RequestQuit());tray.ContextMenuStrip=menu;tray.DoubleClick+=(s,e)=>ShowSettings();
-   timer.Tick+=(s,e)=>TickSafe();ShowSettings();if(storageBlocked){MessageBox.Show("Не удалось прочитать настройки и резервную копию. Сохранение отключено. Подробности в журнале.");}StartEvents();timer.Start();
+   foldTimer.Tick+=(s,e)=>Fold();timer.Tick+=(s,e)=>TickSafe();ShowSettings();if(storageBlocked){MessageBox.Show("Не удалось прочитать настройки и резервную копию. Сохранение отключено. Подробности в журнале.");}StartEvents();timer.Start();
   }
   string FileAt(string name){return Path.Combine(configDir,name);}
   bool storageBlocked;
@@ -341,7 +341,33 @@ namespace MotionGuard {
    }
    return found;
   }
-  void StartTarget(DateTime now){
+  [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr hwnd,int cmd);
+  [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hwnd);
+  [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr hwnd,int index);
+  readonly System.Windows.Forms.Timer foldTimer=new System.Windows.Forms.Timer{Interval=200};
+  DateTime foldUntil;
+  IntPtr stableWindow;
+  void BeginFold(){
+   foldTimer.Stop();stableWindow=IntPtr.Zero;
+   if(owned==null||cfg.WindowAction==0||!Same(Path.GetFileNameWithoutExtension(expected),MulName)||shuttingDown||!session)return;
+   foldUntil=DateTime.UtcNow.AddSeconds(15);foldTimer.Start();
+  }
+  void Fold(){
+   try{
+    if(owned==null||owned.HasExited||!session||shuttingDown||stopAsked||cfg.Paused||cfg.WindowAction==0||DateTime.UtcNow>=foldUntil){foldTimer.Stop();return;}
+    owned.Refresh();var h=owned.MainWindowHandle;
+    if(h==IntPtr.Zero||!IsWindowVisible(h)||IsIconic(h))return;
+    if((GetWindowLong(h,-16)&0x00C00000)!=0x00C00000)return;
+    var title=owned.MainWindowTitle;
+    if(title.IndexOf("Mulmiyac",StringComparison.OrdinalIgnoreCase)<0)return;
+    if(stableWindow!=h){stableWindow=h;return;}
+    uint pid;GetWindowThreadProcessId(h,out pid);
+    if(pid!=owned.Id||!Same(ProcPath(owned),expected))return;
+    foldTimer.Stop();
+    if(cfg.WindowAction==2)Log(owned.CloseMainWindow()?"Mulmiyac • отправлено закрытие окна для трея":"Mulmiyac • окно не приняло закрытие");
+    else Log(ShowWindowAsync(h,7)?"Mulmiyac • отправлено сворачивание":"Mulmiyac • не удалось свернуть");
+   }catch(Exception e){foldTimer.Stop();Log("Ошибка сворачивания "+e.Message);}
+  }  void StartTarget(DateTime now){
    attempted=true;ownedForce=cfg.ForceClose;
    try{
     expected=cfg.Mode==1?Catalog.FindMul(games):cfg.MulPath;
@@ -360,22 +386,23 @@ namespace MotionGuard {
      waiting=true;deadline=now.AddSeconds(60);Report("Ожидание Mulmiyac в Steam");
     }else{
      owned=Process.Start(new ProcessStartInfo(expected){UseShellExecute=false,WorkingDirectory=Path.GetDirectoryName(expected)});
-     if(owned==null)throw new InvalidOperationException();
+     if(owned==null)throw new InvalidOperationException();BeginFold();
      Report("Запущено • "+Path.GetFileName(expected));
     }
    }catch(Exception e){Report("Ошибка запуска • "+e.Message);}
   }
+  bool FullExitEnabled(){return cfg.FullExit&&Same(Path.GetFileNameWithoutExtension(expected),MulName);}
   void StopOwned(DateTime now){
    if(owned==null)return;
    try{
     if(owned.HasExited){owned.Dispose();owned=null;return;}
     if(!stopAsked){
-     stopAsked=true;closeSent=now;owned.Refresh();
-     bool sent=owned.CloseMainWindow();
+     stopAsked=true;closeSent=now;foldTimer.Stop();owned.Refresh();
+     bool sent=owned.CloseMainWindow();if(FullExitEnabled()&&!sent)closeSent=now.AddSeconds(-2);
      Report(sent?"Запрошено закрытие":"Нет доступного окна для закрытия");
     }
-    if((now-closeSent).TotalSeconds>=8){
-     if(ownedForce&&!owned.HasExited&&Same(ProcPath(owned),expected)){owned.Kill();Report("Процесс завершён принудительно");}
+    if((now-closeSent).TotalSeconds>=(FullExitEnabled()?2:8)){
+     if((FullExitEnabled()||ownedForce)&&!owned.HasExited&&Same(ProcPath(owned),expected)){owned.Kill();Report("Процесс завершён принудительно");}
      else if(!owned.HasExited)Report("Закройте приложение вручную");
     }
    }catch(Exception e){Report("Ошибка закрытия • "+e.Message);}
@@ -384,7 +411,7 @@ namespace MotionGuard {
    if(waiting){
     bool uncertain;var p=Existing(expected,out uncertain);
     if(p!=null){
-     if(Started(p)>=requestedAt.AddMilliseconds(-150).Ticks&&!uncertain){owned=p;Report("Mulmiyac запущен");}
+     if(Started(p)>=requestedAt.AddMilliseconds(-150).Ticks&&!uncertain){owned=p;BeginFold();Report("Mulmiyac запущен");}
      else{p.Dispose();Report("Запуск не подтверждён");}
      waiting=false;
     }else if(now>=deadline){waiting=false;Report("Steam не запустил Mulmiyac за 60 с");}
@@ -396,7 +423,7 @@ namespace MotionGuard {
     stopAsked=false;
    }
    if(wanted){
-    if(!session){session=true;due=now.AddSeconds(cfg.DelayStart);attempted=owned!=null||waiting;stopDue=DateTime.MinValue;if(!attempted)Report("Ожидание запуска");}
+    if(!session){if(stopAsked&&owned!=null){stopAsked=false;Report("Закрытие отменено • игра запущена");}session=true;due=now.AddSeconds(cfg.DelayStart);attempted=owned!=null||waiting;stopDue=DateTime.MinValue;if(!attempted)Report("Ожидание запуска");}
     if(!attempted&&owned==null&&!waiting&&now>=due){
      if(cfg.Mode==1&&reading&&now<due.AddSeconds(15))return;
      StartTarget(now);
@@ -420,7 +447,7 @@ namespace MotionGuard {
   }
 
   void Options(){
-   using(var d=new Form{Text="Запуск и завершение",Icon=form.Icon,Font=form.Font,ClientSize=new Size(570,450),FormBorderStyle=FormBorderStyle.FixedDialog,MaximizeBox=false,MinimizeBox=false,StartPosition=FormStartPosition.CenterParent}){
+   using(var d=new Form{Text="Запуск и завершение",Icon=form.Icon,Font=form.Font,ClientSize=new Size(570,516),FormBorderStyle=FormBorderStyle.FixedDialog,MaximizeBox=false,MinimizeBox=false,StartPosition=FormStartPosition.CenterParent}){
     var mode=new ComboBox{Left=20,Top=43,Width=530,DropDownStyle=ComboBoxStyle.DropDownList};
     mode.Items.AddRange(new object[]{"Тестовая надпись","Mulmiyac через Steam","Запуск выбранного EXE"});mode.SelectedIndex=cfg.Mode;
     var file=new TextBox{Left=20,Top=88,Width=415,ReadOnly=true,Text=cfg.MulPath};
@@ -428,24 +455,31 @@ namespace MotionGuard {
     browse.Click+=(s,e)=>{using(var dlg=new OpenFileDialog{Title="Выберите программу для запуска",Filter="Приложения (*.exe)|*.exe",FileName=file.Text})if(dlg.ShowDialog(d)==DialogResult.OK)file.Text=dlg.FileName;};
     var start=new NumericUpDown{Left=20,Top=160,Width=230,Maximum=120,Value=cfg.DelayStart};
     var stop=new NumericUpDown{Left=300,Top=160,Width=250,Maximum=120,Value=cfg.DelayStop};
-    var force=new CheckBox{Left=20,Top=205,AutoSize=true,Text="Завершать процесс, если он не закрылся за 8 секунд",Checked=cfg.ForceClose};
-    var note=new Label{Left=20,Top=240,Width=530,Height=62};
-    var auto=new CheckBox{Left=20,Top=312,AutoSize=true,Text="Запускать MotionGuard в трее при входе в Windows",Checked=StartupEnabled()};
-    var hint=new Label{Left=20,Top=346,Width=530,Height=44,Text="Для автозапуска оставьте MotionGuard в постоянной папке."};
-    var ok=new Button{Left=300,Top=394,Width=122,Height=36,Text="Сохранить"};
-    var cancel=new Button{Left=432,Top=394,Width=118,Height=36,Text="Отмена",DialogResult=DialogResult.Cancel};
+    var fold=new ComboBox{Left=20,Top=331,Width=530,DropDownStyle=ComboBoxStyle.DropDownList};
+    fold.Items.AddRange(new object[]{"Оставить окно без изменений","Свернуть окно","В трей через × (если крестик не завершает Mulmiyac)"});
+    fold.SelectedIndex=Math.Max(0,Math.Min(2,cfg.WindowAction));
+    d.Controls.Add(new Label{Left=20,Top=303,Width=530,Text="Окно Mulmiyac после автоматического запуска"});
+    d.Controls.Add(fold);
+    var force=new ComboBox{Left=20,Top=219,Width=530,DropDownStyle=ComboBoxStyle.DropDownList};
+    force.Items.AddRange(new object[]{"Запросить обычное закрытие","Завершить процесс, если он не закрылся за 8 секунд","Полностью закрыть Mulmiyac, включая трей"});
+    force.SelectedIndex=cfg.FullExit?2:cfg.ForceClose?1:0;
+    d.Controls.Add(new Label{Left=20,Top=193,Width=530,Text="После выхода из последней подходящей игры"});
+    var note=new Label{Left=20,Top=251,Width=530,Height=51};    var auto=new CheckBox{Left=20,Top=378,AutoSize=true,Text="Запускать MotionGuard в трее при входе в Windows",Checked=StartupEnabled()};
+    var hint=new Label{Left=20,Top=412,Width=530,Height=44,Text="Для автозапуска оставьте MotionGuard в постоянной папке."};
+    var ok=new Button{Left=300,Top=460,Width=122,Height=36,Text="Сохранить"};
+    var cancel=new Button{Left=432,Top=460,Width=118,Height=36,Text="Отмена",DialogResult=DialogResult.Cancel};
     d.Controls.AddRange(new Control[]{new Label{Text="Режим работы",Left=20,Top=13,Width=450},mode,file,browse,new Label{Left=20,Top=131,Width=260,Text="Задержка запуска, с"},new Label{Left=300,Top=131,Width=250,Text="Задержка закрытия, с"},start,stop,force,note,auto,hint,ok,cancel});
     d.CancelButton=cancel;d.AcceptButton=ok;
-    Action refresh=()=>{file.Enabled=browse.Enabled=mode.SelectedIndex==2;start.Enabled=stop.Enabled=force.Enabled=mode.SelectedIndex>0;
-     note.Text=mode.SelectedIndex==0?"Тестовый режим показывает только надпись. Задержки не применяются.":force.Checked?"При принудительном завершении могут потеряться несохранённые изменения.":"Если приложение сворачивается в трей вместо выхода, его может потребоваться закрыть вручную.";};
-    mode.SelectedIndexChanged+=(s,e)=>refresh();force.CheckedChanged+=(s,e)=>refresh();refresh();
+    Action refresh=()=>{fold.Enabled=mode.SelectedIndex>0;file.Enabled=browse.Enabled=mode.SelectedIndex==2;start.Enabled=stop.Enabled=force.Enabled=mode.SelectedIndex>0;
+     note.Text=mode.SelectedIndex==0?"Тестовая надпись исчезнет после выхода из игры.":force.SelectedIndex==2?"Только для Mulmiyac. Процесс в трее завершается принудительно. Несохранённые изменения могут потеряться.":force.SelectedIndex==1?"Принудительное завершение может привести к потере изменений.":"Если приложение свернётся в трей, оно может остаться запущенным.";};    mode.SelectedIndexChanged+=(s,e)=>refresh();force.SelectedIndexChanged+=(s,e)=>refresh();refresh();
     ok.Click+=(s,e)=>{
      if(mode.SelectedIndex==2&&(!File.Exists(file.Text)||!Same(Path.GetExtension(file.Text),".exe")||Same(file.Text,Application.ExecutablePath))){MessageBox.Show(d,"Выберите существующий EXE другой программы.");return;}
      if((waiting||owned!=null)&&(mode.SelectedIndex!=cfg.Mode||!Same(file.Text,cfg.MulPath))){MessageBox.Show(d,"Сначала закройте запущенную программу и дождитесь завершения запуска.");return;}
+     if(mode.SelectedIndex==2&&force.SelectedIndex==2&&!Same(Path.GetFileNameWithoutExtension(file.Text),MulName)){MessageBox.Show(d,"Для этого режима выберите оригинальный EXE Mulmiyac.");return;}
      try{if(auto.Checked!=StartupEnabled())SetStartup(auto.Checked);}catch(Exception err){MessageBox.Show(d,err.Message);return;}
-     cfg.Mode=mode.SelectedIndex;cfg.MulPath=file.Text;cfg.DelayStart=(int)start.Value;cfg.DelayStop=(int)stop.Value;cfg.ForceClose=force.Checked;
+     cfg.WindowAction=fold.SelectedIndex;cfg.Mode=mode.SelectedIndex;cfg.MulPath=file.Text;cfg.DelayStart=(int)start.Value;cfg.DelayStop=(int)stop.Value;cfg.ForceClose=force.SelectedIndex==1;cfg.FullExit=force.SelectedIndex==2;
      if(owned==null&&!waiting){session=false;attempted=false;}else ownedForce=cfg.ForceClose;
-     Save();Log("Режим • "+mode.Text);form.Text="MotionGuard 1.0  •  "+mode.Text;d.DialogResult=DialogResult.OK;
+     Save();Log("Режим • "+mode.Text);form.Text="MotionGuard 1.2  •  "+mode.Text;d.DialogResult=DialogResult.OK;
     };
     Colors(d);d.ShowDialog(form);
    }
@@ -484,7 +518,7 @@ namespace MotionGuard {
    TrackWindows(ref bounds);var nowActive=String.Join(", ",active.OrderBy(x=>x));if(nowActive!=lastActive){Log(nowActive==""?"Нет активных игр":"Активные игры • "+nowActive);lastActive=nowActive;}if(active.Count>0&&cfg.Mode==0)banner.Display(bounds);else banner.Hide();Drive(cfg.Mode!=0&&active.Count>0,DateTime.UtcNow);
    UpdateStatus(feedback!=""?feedback:cfg.Paused?"Пауза":active.Count>0?"Включено • "+String.Join(", ",active):pending.Count>0?"Проверка тегов Steam…":"Ожидание игры от первого лица");
   }
-  void Quit(){exiting=true;timer.Stop();UnhookWinEvent(focus);UnhookWinEvent(windowsHook);Log("Выход");folders.Dispose();addMenu.Dispose();folderMenu.Dispose();rowMenu.Dispose();banner.Dispose();tray.Dispose();form.Dispose();ExitThread();}
+  void Quit(){exiting=true;foldTimer.Dispose();timer.Stop();UnhookWinEvent(focus);UnhookWinEvent(windowsHook);Log("Выход");folders.Dispose();addMenu.Dispose();folderMenu.Dispose();rowMenu.Dispose();banner.Dispose();tray.Dispose();form.Dispose();ExitThread();}
   ComboBox filter=new ComboBox{DropDownStyle=ComboBoxStyle.DropDownList,Width=155};
   Dictionary<string,long> forgotten=new Dictionary<string,long>();
   HashSet<string> notified=new HashSet<string>();
@@ -697,7 +731,7 @@ namespace MotionGuard {
   }
   void ShowSettings(){
    if(form!=null){form.Show();form.WindowState=FormWindowState.Normal;form.Activate();return;}
-   form=new Form{Text="MotionGuard 1.0  •  "+new[]{"Тестовая надпись","Mulmiyac через Steam","Запуск выбранного EXE"}[cfg.Mode],Icon=tray.Icon,Font=new Font("Segoe UI",10),ClientSize=new Size(930,580),MinimumSize=new Size(795,460),StartPosition=FormStartPosition.CenterScreen,KeyPreview=true};
+   form=new Form{Text="MotionGuard 1.2  •  "+new[]{"Тестовая надпись","Mulmiyac через Steam","Запуск выбранного EXE"}[cfg.Mode],Icon=tray.Icon,Font=new Font("Segoe UI",10),ClientSize=new Size(930,580),MinimumSize=new Size(795,460),StartPosition=FormStartPosition.CenterScreen,KeyPreview=true};
    form.FormClosing+=(s,e)=>{if(!exiting&&e.CloseReason==CloseReason.UserClosing){e.Cancel=true;form.Hide();}};
    var box=new TableLayoutPanel{Dock=DockStyle.Fill,Padding=new Padding(20,12,20,6),ColumnCount=1,RowCount=4};
    foreach(int h in new[]{74,52,0,36})box.RowStyles.Add(new RowStyle(h==0?SizeType.Percent:SizeType.Absolute,h==0?100:h));
