@@ -1,0 +1,34 @@
+name: MotionGuard 1.0
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/release-1.0.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  release:
+    if: github.repository == 'aleksey-19/MotionGuard'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: bc03dde84d8599f10956ff123f732024adba6dd5
+          persist-credentials: false
+      - name: Build and verify
+        shell: pwsh
+        run: |
+          .\build.cmd
+          if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+          $test = Start-Process .\MotionGuard.exe -ArgumentList '--self-test' -Wait -PassThru
+          if ($test.ExitCode -ne 0) { throw 'Self-test failed' }
+          Compress-Archive -LiteralPath MotionGuard.exe,README.md -DestinationPath MotionGuard-1.0.zip
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $sha = git rev-parse HEAD
+          gh release create v1.0 MotionGuard-1.0.zip --repo aleksey-19/MotionGuard --target $sha --title 'MotionGuard 1.0' --notes 'Первая публичная версия для Windows. Скачайте MotionGuard-1.0.zip, распакуйте и запустите MotionGuard.exe. Режим запуска выбирается в настройках. Mulmiyac приобретается отдельно.'
+          if ($LASTEXITCODE -ne 0) { throw 'Release failed' }
+          gh release view v1.0 --repo aleksey-19/MotionGuard --json url,assets
